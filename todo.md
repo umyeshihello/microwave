@@ -1,4 +1,2 @@
--   isolate unsafe
--   refresh active mics
 -   speaker volume stepping binds ?
--   haptics on press (looked into, seems not possible with libovr)
+-   haptics on press (not possible with libovr, but openvr can do it)

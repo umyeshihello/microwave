@@ -1,36 +1,32 @@
-use std::io::Cursor;
-
 use iced::{
-    alignment::Vertical,
+    alignment::{Horizontal, Vertical},
     color,
     futures::channel::mpsc,
     widget::{button, column, container, pick_list, radio, row, svg, text},
     Element, Length,
 };
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Source};
 
-use super::error::Error;
 use crate::{
-    microphone::{self, Microphone},
-    ovr::{self, ControllerEvent},
-    poller, State,
+    audio::Audio,
+    microphone::{self, Info, Microphone},
+    poller::{self, Connection, ControllerEvent},
 };
 
 const MUTED_SVG: &[u8] = include_bytes!("../../res/muted.svg");
 const UNMUTED_SVG: &[u8] = include_bytes!("../../res/unmuted.svg");
 
-const MUTED_AUDIO: Cursor<&[u8]> = Cursor::new(include_bytes!("../../res/mute.wav"));
-const UNMUTED_AUDIO: Cursor<&[u8]> = Cursor::new(include_bytes!("../../res/unmute.wav"));
-
 pub struct Ready {
-    pub poller: mpsc::Sender<poller::Message>,
-    pub headset: String,
-    pub mic: Microphone,
-    pub mics: Vec<String>,
-    pub mode: MicMode,
-    pub binding: String,
-    pub is_setting_binding: bool,
-    pub audio: Option<(OutputStream, OutputStreamHandle)>,
+    poller: mpsc::Sender<poller::Message>,
+    headset: String,
+    mic: Microphone,
+    mics: Vec<Info>,
+    mode: MicMode,
+    /// Whether the microphone was muted before push to talk took over.
+    muted_before: bool,
+    binding: String,
+    is_setting_binding: bool,
+    audio: Audio,
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,26 +37,37 @@ pub enum MicMode {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    Controller(ovr::ControllerEvent),
+    Controller(ControllerEvent),
     MuteToggle,
     MicMode(MicMode),
-    MicSelected(String),
+    MicSelected(Info),
+    MicListOpened,
     SettingControllerBind,
+    Refresh,
 }
 
 impl Ready {
-    pub fn update(&mut self, message: Message) -> Option<State> {
+    pub fn new(connection: Connection, mic: Microphone, mics: &[Microphone]) -> Self {
+        Self {
+            poller: connection.poller,
+            headset: connection.headset,
+            muted_before: mic.muted,
+            mic,
+            mics: infos(mics),
+            mode: MicMode::MuteAndUnmute,
+            binding: connection.binding,
+            is_setting_binding: false,
+            audio: Audio::new(),
+            error: None,
+        }
+    }
+
+    pub fn update(&mut self, message: Message) {
         match message {
             Message::Controller(event) => match (event, self.mode) {
-                (ControllerEvent::Pressed, MicMode::PushToTalk) => {
-                    self.set_mute(false);
-                }
-                (ControllerEvent::Released, MicMode::PushToTalk) => {
-                    self.set_mute(true);
-                }
-                (ControllerEvent::Pressed, MicMode::MuteAndUnmute) => {
-                    self.set_mute(!self.mic.muted);
-                }
+                (ControllerEvent::Pressed, MicMode::PushToTalk) => self.set_mute(false, true),
+                (ControllerEvent::Released, MicMode::PushToTalk) => self.set_mute(true, true),
+                (ControllerEvent::Pressed, MicMode::MuteAndUnmute) => self.toggle_mute(true),
                 (ControllerEvent::Released, MicMode::MuteAndUnmute) => {}
                 (ControllerEvent::BindingUpdate(binding), _) => {
                     self.binding = binding;
@@ -70,55 +77,56 @@ impl Ready {
                     self.is_setting_binding = false;
                 }
             },
-            Message::MuteToggle => {
-                let _ = unsafe { self.mic.set_mute(!self.mic.muted) };
-            }
+            Message::MuteToggle => self.toggle_mute(false),
             Message::MicMode(mode) => {
-                let mute = match mode {
-                    MicMode::MuteAndUnmute => false,
-                    MicMode::PushToTalk => true,
-                };
-
-                let _ = unsafe { self.mic.set_mute(mute) };
-
-                self.mode = mode;
+                if mode != self.mode {
+                    self.release_mic();
+                    self.mode = mode;
+                    self.take_mic();
+                }
             }
             Message::MicSelected(choice) => {
-                let mics = match unsafe { microphone::active() } {
-                    Ok(mics) => mics,
-                    Err(error) => {
-                        return Some(State::Error(Error {
-                            error: error.to_string(),
-                        }))
-                    }
-                };
+                if choice.id == self.mic.info.id {
+                    return;
+                }
 
-                match mics.iter().find(|mic| mic.name == choice).cloned() {
-                    Some(mic) => self.mic = mic,
-                    None => {
-                        return Some(State::Error(Error {
-                            error: "Mic now unable to be used".to_string(),
-                        }));
+                match find_mic(&choice.id) {
+                    Some(mic) => {
+                        self.release_mic();
+                        self.mic = mic;
+                        self.error = None;
+                        self.take_mic();
                     }
+                    None => self.error = Some(format!("{choice} is no longer available")),
+                }
+            }
+            Message::MicListOpened => {
+                if let Ok(mics) = microphone::active() {
+                    self.mics = infos(&mics);
                 }
             }
             Message::SettingControllerBind => {
-                let _ = self.poller.try_send(poller::Message::SettingBind);
-
-                self.is_setting_binding = true;
+                if self.poller.try_send(poller::Message::SettingBind).is_ok() {
+                    self.binding = "Press the buttons to use...".to_string();
+                    self.is_setting_binding = true;
+                }
             }
-        };
-
-        None
+            Message::Refresh => {
+                let _ = self.mic.refresh();
+            }
+        }
     }
 
-    pub fn view(&self) -> Element<Message> {
+    pub fn view(&self) -> Element<'_, Message> {
         let header = row![
-            text("Microwave").width(Length::Fill).size(24),
+            text("Microwave").size(24),
             text!("Connected to {}", self.headset)
+                .width(Length::Fill)
+                .align_x(Horizontal::Right)
                 .size(18)
                 .color(color!(0x3FC661))
         ]
+        .spacing(16)
         .align_y(Vertical::Center);
 
         let mic_mode = column![
@@ -175,11 +183,15 @@ impl Ready {
             text("Microphone"),
             pick_list(
                 self.mics.as_slice(),
-                Some(&self.mic.name),
+                Some(&self.mic.info),
                 Message::MicSelected,
             )
+            .on_open(Message::MicListOpened)
             .width(Length::Fill)
-            .padding(16)
+            .padding(16),
+            self.error
+                .as_ref()
+                .map(|error| text(error).style(text::danger))
         ]
         .spacing(8);
 
@@ -192,18 +204,65 @@ impl Ready {
             .into()
     }
 
-    fn set_mute(&mut self, mute: bool) {
-        if unsafe { self.mic.set_mute(mute).is_ok() } {
-            if let Some((_, stream_handle)) = &self.audio {
-                let cursor = if mute { MUTED_AUDIO } else { UNMUTED_AUDIO };
+    fn toggle_mute(&mut self, sound: bool) {
+        // Something else may have changed it since the last refresh
+        let _ = self.mic.refresh();
+        self.set_mute(!self.mic.muted, sound);
+    }
 
-                let Ok(source) = Decoder::new(cursor) else {
-                    return;
-                };
+    fn set_mute(&mut self, mute: bool, sound: bool) {
+        let result = self.mic.set_mute(mute).or_else(|error| {
+            // A microphone that was unplugged and plugged back in needs a new handle
+            self.mic = find_mic(&self.mic.info.id).ok_or(error)?;
+            self.mic.set_mute(mute)
+        });
 
-                // TODO: Try choosing a new default output if this errors
-                let _ = stream_handle.play_raw(source.convert_samples());
+        match result {
+            Ok(()) => {
+                self.error = None;
+
+                if sound {
+                    self.audio.play(mute);
+                }
+            }
+            Err(error) => {
+                let action = if mute { "mute" } else { "unmute" };
+                self.error = Some(format!("Couldn't {action} the microphone: {error}"));
             }
         }
     }
+
+    /// Push to talk keeps the microphone muted until the binding is held.
+    fn take_mic(&mut self) {
+        if self.mode == MicMode::PushToTalk {
+            let _ = self.mic.refresh();
+            self.muted_before = self.mic.muted;
+            self.set_mute(true, false);
+        }
+    }
+
+    /// Undoes [`Self::take_mic`], so the microphone doesn't stay muted for other
+    /// apps.
+    fn release_mic(&mut self) {
+        if self.mode == MicMode::PushToTalk {
+            let _ = self.mic.set_mute(self.muted_before);
+        }
+    }
+}
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        self.release_mic();
+    }
+}
+
+fn find_mic(id: &str) -> Option<Microphone> {
+    microphone::active()
+        .ok()?
+        .into_iter()
+        .find(|mic| mic.info.id == id)
+}
+
+fn infos(mics: &[Microphone]) -> Vec<Info> {
+    mics.iter().map(|mic| mic.info.clone()).collect()
 }

@@ -3,18 +3,21 @@
     windows_subsystem = "windows"
 )]
 
+mod audio;
+mod binding;
+mod input;
 mod microphone;
-mod ovr;
 mod poller;
 mod screen;
 
+use std::time::Duration;
+
 use iced::{
     window::{icon, Settings},
-    Element, Subscription, Task, Theme,
+    Element, Subscription, Theme,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
-use ovr::{Ovr, OvrError, OVR_SESSION};
 use poller::Event;
 use screen::{
     error::{self, Error},
@@ -28,7 +31,7 @@ struct Microwave {
 
 enum State {
     Loading,
-    Ready(Ready),
+    Ready(Box<Ready>),
     Error(Error),
 }
 
@@ -45,7 +48,8 @@ fn main() -> iced::Result {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
     }
 
-    iced::application("Microwave", Microwave::update, Microwave::view)
+    let result = iced::application(Microwave::new, Microwave::update, Microwave::view)
+        .title("Microwave")
         .theme(Microwave::theme)
         .subscription(Microwave::subscription)
         .window(Settings {
@@ -53,28 +57,20 @@ fn main() -> iced::Result {
             icon: icon::from_file_data(include_bytes!("../res/microwave.png"), None).ok(),
             ..Default::default()
         })
-        .run_with(Microwave::new)?;
+        .run();
 
-    // TODO: Probably replaceable with an on application close callback
     unsafe {
-        if !OVR_SESSION.is_null() {
-            Ovr::shutdown(OVR_SESSION);
-        }
-
         CoUninitialize();
     }
 
-    Ok(())
+    result
 }
 
 impl Microwave {
-    fn new() -> (Self, Task<Message>) {
-        (
-            Self {
-                state: State::Loading,
-            },
-            Task::none(),
-        )
+    fn new() -> Self {
+        Self {
+            state: State::Loading,
+        }
     }
 
     fn theme(&self) -> Theme {
@@ -82,18 +78,23 @@ impl Microwave {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        if let State::Error(_) = &self.state {
-            Subscription::none()
-        } else {
+        // Leaving this out drops the poller, which disconnects from the headset
+        let poller = || {
             Subscription::run(poller::poll).map(|event| match event {
-                Event::Ready(headset, sender) => {
-                    Message::Loading(loading::Message::Ready((headset, sender)))
-                }
+                Event::Ready(connection) => Message::Loading(loading::Message::Ready(connection)),
                 Event::Controller(event) => Message::Ready(ready::Message::Controller(event)),
-                Event::Error(OvrError { code, reason }) => {
-                    Message::Errored(format!("OVR Error\nCode {code}\nReason {reason}"))
-                }
+                Event::Error(error) => Message::Errored(error.to_string()),
             })
+        };
+
+        match &self.state {
+            State::Loading => poller(),
+            State::Ready(_) => Subscription::batch([
+                poller(),
+                iced::time::every(Duration::from_secs(1))
+                    .map(|_| Message::Ready(ready::Message::Refresh)),
+            ]),
+            State::Error(_) => Subscription::none(),
         }
     }
 
@@ -110,7 +111,9 @@ impl Microwave {
                     return;
                 };
 
-                ready.update(message)
+                ready.update(message);
+
+                None
             }
             Message::Error(message) => {
                 let State::Error(error) = &mut self.state else {
@@ -126,7 +129,7 @@ impl Microwave {
         };
     }
 
-    fn view(&self) -> Element<Message> {
+    fn view(&self) -> Element<'_, Message> {
         match &self.state {
             State::Loading => loading::view().map(Message::Loading),
             State::Ready(ready) => ready.view().map(Message::Ready),

@@ -1,23 +1,27 @@
 [package]
 name = "microwave"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-iced = { version = "0.13.1", features = ["tokio", "svg", "image"] }
-rodio = "0.19.0"
-tokio = { version = "1.40.0", features = ["time", "macros"] }
-windows = { version = "0.58.0", features = [
+iced = { version = "0.14.0", features = ["tokio", "svg", "image"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav"] }
+serde_json = "1"
+tokio = { version = "1.55.1", features = ["time", "macros"] }
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Devices_Properties",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 
 [build-dependencies]
-bindgen = "0.70.1"
+bindgen = "0.73.2"
+cc = "1.16.0"
 
 [profile.release-opt]
 inherits = "release"

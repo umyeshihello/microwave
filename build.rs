@@ -1,46 +1,78 @@
-use std::env;
-use std::path::PathBuf;
+use std::{env, path::Path};
 
 fn main() {
-    // This is the directory where the `c` library is located.
-    let libdir_path = PathBuf::from("libovr")
-        // Canonicalize the path as `rustc-link-search` requires an absolute
-        // path.
-        .canonicalize()
-        .expect("cannot canonicalize path");
+    let root = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let root = Path::new(&root);
 
-    // This is the path to the `c` headers file.
-    let headers_path = libdir_path.join("headers/wrapper.h");
-    let headers_path_str = headers_path.to_str().expect("Path is not a valid string");
+    // LibOVR (Oculus runtime), prebuilt static library.
+    println!(
+        "cargo:rustc-link-search=native={}",
+        root.join("libovr/lib").display()
+    );
+    println!("cargo:rustc-link-lib=static=LibOVR");
 
-    // This is the path to the static library file.
-    let lib_path = libdir_path.join("lib");
+    generate_bindings(
+        bindgen::Builder::default().header(path(&root.join("libovr/headers/wrapper.h"))),
+        "ovr_bindings.rs",
+    );
 
-    // Tell cargo to look for shared libraries in the specified directory
-    println!("cargo:rustc-link-search={}", lib_path.to_str().unwrap());
+    // OpenVR (SteamVR) loader, built from source so there is no DLL to ship.
+    let src = root.join("openvr/src");
+    let headers = root.join("openvr/headers");
 
-    // Tell cargo to tell rustc to link our `hello` library. Cargo will
-    // automatically know it must look for a `libhello.a` file.
-    println!("cargo:rustc-link-lib=LibOVR");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .warnings(false)
+        // CMake sets WIN32 by itself, and the sources rely on it
+        .define("WIN32", None)
+        .define("WIN64", None)
+        .define("VR_API_PUBLIC", None)
+        .define("OPENVR_BUILD_STATIC", None)
+        .define("VRCORE_NO_PLATFORM", None)
+        .define("_CRT_SECURE_NO_WARNINGS", None)
+        .include(&src)
+        .include(src.join("vrcore"))
+        .include(&headers)
+        .files(
+            [
+                "openvr_api_public.cpp",
+                "jsoncpp.cpp",
+                "vrcore/dirtools_public.cpp",
+                "vrcore/envvartools_public.cpp",
+                "vrcore/hmderrors_public.cpp",
+                "vrcore/pathtools_public.cpp",
+                "vrcore/sharedlibtools_public.cpp",
+                "vrcore/strtools_public.cpp",
+                "vrcore/vrpathregistry_public.cpp",
+            ]
+            .map(|file| src.join(file)),
+        )
+        .compile("openvr_api");
 
-    // The bindgen::Builder is the main entry point
-    // to bindgen, and lets you build up options for
-    // the resulting bindings.
-    let bindings = bindgen::Builder::default()
-        // The input header we would like to generate
-        // bindings for.
-        .header(headers_path_str)
-        // Tell cargo to invalidate the built crate whenever any of the
-        // included header files changed.
+    println!("cargo:rustc-link-lib=shell32");
+    println!("cargo:rerun-if-changed=openvr");
+
+    generate_bindings(
+        bindgen::Builder::default()
+            .header(path(&headers.join("openvr_capi.h")))
+            .clang_arg("-DOPENVR_API_NODLL")
+            .prepend_enum_name(false)
+            .allowlist_type("VR_IVR(System|Input)_FnTable|VREvent_t|EVR.*")
+            .allowlist_var("IVR(System|Input)_Version|k_unTrackedDeviceIndex_Hmd"),
+        "openvr_bindings.rs",
+    );
+}
+
+fn generate_bindings(builder: bindgen::Builder, output: &str) {
+    builder
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
-        // Finish the builder and generate the bindings.
         .generate()
-        // Unwrap the Result and panic on failure.
-        .expect("Unable to generate bindings");
+        .unwrap_or_else(|error| panic!("unable to generate {output}: {error}"))
+        .write_to_file(Path::new(&env::var("OUT_DIR").unwrap()).join(output))
+        .unwrap_or_else(|error| panic!("unable to write {output}: {error}"));
+}
 
-    // Write the bindings to the $OUT_DIR/bindings.rs file.
-    let out_path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("bindings.rs");
-    bindings
-        .write_to_file(out_path)
-        .expect("Couldn't write bindings!");
+fn path(path: &Path) -> &str {
+    path.to_str().expect("path is not valid UTF-8")
 }

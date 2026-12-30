@@ -1,57 +1,102 @@
+use std::fmt;
+
 use windows::{
-    core::GUID,
+    core::{Result, GUID},
     Win32::{
-        Devices::Properties,
+        Devices::Properties::DEVPKEY_Device_FriendlyName,
+        Foundation::PROPERTYKEY,
         Media::Audio::{
-            eCapture, Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator,
-            DEVICE_STATE_ACTIVE,
+            eCapture, eConsole, Endpoints::IAudioEndpointVolume, IMMDevice, IMMDeviceEnumerator,
+            MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
         },
-        System::Com::{CoCreateInstance, CLSCTX_ALL, STGM_READ},
-        UI::Shell::PropertiesSystem::PROPERTYKEY,
+        System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ},
     },
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Microphone {
-    pub id: String,
-    pub name: String,
+    pub info: Info,
     pub muted: bool,
     volume: IAudioEndpointVolume,
 }
 
+/// Identifies a microphone. Names alone aren't unique.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub id: String,
+    pub name: String,
+}
+
+impl fmt::Display for Info {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
 impl Microphone {
-    pub unsafe fn set_mute(&mut self, mute: bool) -> windows::core::Result<()> {
-        self.volume.SetMute(mute, &GUID::zeroed())?;
+    pub fn set_mute(&mut self, mute: bool) -> Result<()> {
+        unsafe { self.volume.SetMute(mute, &GUID::zeroed())? };
         self.muted = mute;
 
         Ok(())
     }
-}
 
-pub unsafe fn active() -> windows::core::Result<Vec<Microphone>> {
-    let enumerator =
-        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let collection = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+    /// Picks up mute changes made outside of the app.
+    pub fn refresh(&mut self) -> Result<()> {
+        self.muted = unsafe { self.volume.GetMute()?.as_bool() };
 
-    let mut inputs = vec![];
-
-    for i in 0..collection.GetCount()? {
-        let device = collection.Item(i)?;
-        let volume = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?;
-
-        inputs.push(Microphone {
-            id: device.GetId()?.to_string()?,
-            name: device
-                .OpenPropertyStore(STGM_READ)?
-                .GetValue(&PROPERTYKEY {
-                    fmtid: Properties::DEVPKEY_Device_FriendlyName.fmtid,
-                    pid: Properties::DEVPKEY_Device_FriendlyName.pid,
-                })?
-                .to_string(),
-            muted: volume.GetMute()?.as_bool(),
-            volume,
-        });
+        Ok(())
     }
 
-    Ok(inputs)
+    fn from_device(device: &IMMDevice) -> Result<Self> {
+        unsafe {
+            let volume = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?;
+
+            Ok(Self {
+                info: Info {
+                    id: device_id(device)?,
+                    name: device
+                        .OpenPropertyStore(STGM_READ)?
+                        .GetValue(&PROPERTYKEY {
+                            fmtid: DEVPKEY_Device_FriendlyName.fmtid,
+                            pid: DEVPKEY_Device_FriendlyName.pid,
+                        })?
+                        .to_string(),
+                },
+                muted: volume.GetMute()?.as_bool(),
+                volume,
+            })
+        }
+    }
+}
+
+/// All usable microphones.
+pub fn active() -> Result<Vec<Microphone>> {
+    unsafe {
+        let collection = enumerator()?.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+
+        // A device can be unplugged halfway through, which shouldn't hide the rest
+        Ok((0..collection.GetCount()?)
+            .filter_map(|i| Microphone::from_device(&collection.Item(i).ok()?).ok())
+            .collect())
+    }
+}
+
+/// ID of the microphone Windows uses by default.
+pub fn default_id() -> Result<String> {
+    unsafe { device_id(&enumerator()?.GetDefaultAudioEndpoint(eCapture, eConsole)?) }
+}
+
+fn enumerator() -> Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+fn device_id(device: &IMMDevice) -> Result<String> {
+    unsafe {
+        let id = device.GetId()?;
+        let string = id.to_string();
+        CoTaskMemFree(Some(id.0.cast_const().cast()));
+
+        Ok(string?)
+    }
 }
